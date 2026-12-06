@@ -1,10 +1,8 @@
 # xmip-core-transport-j1939
 
-J1939 transport: SAE J1939 over CAN — 29-bit identifiers of priority, parameter group and source address, and the transport protocol, BAM and RTS/CTS, for a payload of up to 1785 bytes. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
+J1939 transport: SAE J1939 over a Controller Area Network (CAN), the bus of trucks, tractors and ships, its 29-bit identifiers carrying a priority, a parameter group number (PGN) and the sender's address. One Stream is one parameter group: eight bytes or fewer in one frame, up to 1785 bytes by J1939-21's transport protocol, a broadcast announce message (BAM) to every node or a request to send and clear to send (RTS/CTS) between two. A Receive Location takes one group off the CAN interface its address names, `can0`; a Send Location puts one on it. The bus is the can-bus technology's, and the service links this one on Linux alone, where the kernel's SocketCAN gives it an interface. A technology of [xmip-core-transport](https://github.com/xmip-io/xmip-core-transport).
 
-A send target is read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net), the one reading of a URI every technology calls, and its query is decoded there. Until 2026-09-28 this technology split the query off itself, without percent-decoding it.
-
-A `0x` number in a target is read by `codec::hex::prefixed_number` in [xmip-core-library-codec](https://github.com/xmip-io/xmip-core-library-codec), which refuses a sign; until 2026-09-28 it was read with `from_str_radix`, which took `0x+7e8`.
+An arrival's origin is `j1939://<bus>/0x<pgn>?from=0x<source>`, and it carries the sender's address as the J1939 source address the identity gates read. A send target may name another group and destination, `j1939://can0/0xef00?to=0x21`, either part optional, read by `net::Target` in [xmip-core-library-net](https://github.com/xmip-io/xmip-core-library-net); a target that names neither sends the Location's `pgn` to its `destination`. Sending to 255 broadcasts, and a long group then goes by BAM.
 
 ## Acknowledgement
 
@@ -19,9 +17,30 @@ retryable so it sends the group again. A
 single frame and a broadcast announced by BAM are answered by nobody:
 acceptance is at-most-once there. Each parameter group arrives whole.
 
+## Security
+
+- **The wire.** The host's, both sides: the vehicle's CAN bus. J1939-21 defines no protection.
+- **What it presents.** Nothing. A Location naming a secret is refused as its node starts.
+- **Not spoken yet.** Nothing: J1939-21 defines none (open problem 278).
+
 ## The declaration
 
-What a Location of this technology is configured with is two `const`s in its `declaration` module, `src/declaration.rs`, beside the code, which `Configured` reads (ADR-0064, amendment 2026-11-26): `declaration::SETTINGS`, `source`, `pgn`, `destination`, `priority`, `block` and `timeout`, and `SCHEMES`, `j1939`; the bounds and defaults those name — `GLOBAL`, `MAX_PGN`, `DEFAULT_PRIORITY`, `PROPRIETARY_B` and `DEFAULT_TIMEOUT` — are declared there too, and the code takes them from there, where the first four were the identifier's (`identifier.rs`) until then; the crate root names them as before. Built with its `declaration` feature alone (`--no-default-features --features declaration`), the crate is those and nothing more: its code and every crate the code is built on — the can-bus technology it rides on among them — are behind the default feature, and `socketcan`, which is code, turns the default on with it. So the library the surfaces load carries it without the code, through the gathering crate xmip-core-declaration (open problem 48), and the language server and the desktop suggest and check a J1939 Location's settings though no node in their process loaded the technology. `test/Declaration.Test.ps1` in the estate holds that the declaration builds nothing the transport capability does not.
+`src/declaration.rs` declares the settings and the scheme `j1939`, which `Configured` reads; the crate builds with its `declaration` feature alone, as the capability's guide says: [The declaration](https://github.com/xmip-io/xmip-core-transport/blob/main/doc/adding-a-transport.md#the-declaration).
+
+| setting | side | default | what it sets |
+| --- | --- | --- | --- |
+| `source` | both | required | this node's address on the bus |
+| `pgn` | send | 0xff00, Proprietary B | the group a send carries when its target names none |
+| `destination` | send | 255, every node | the node a send goes to when its target names none |
+| `priority` | both | 6 | each frame's priority, 0 the most urgent |
+| `block` | receive | optional | how many packets each clear to send allows; all when left out |
+| `timeout` | both | 1 s | the wait on a peer that stops mid-transfer |
+
+The declaration also holds J1939-21's bounds the code takes, `GLOBAL` and `MAX_PGN`. The can-bus technology is behind the default feature, and `socketcan` turns the default on with it.
+
+## Not built yet
+
+- A Receive Location keeps to no address: it takes transfers meant for other nodes, and answers another node's request to send (open problem 311).
 
 ## Verification
 
