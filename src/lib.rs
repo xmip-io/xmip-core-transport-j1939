@@ -42,6 +42,8 @@ pub mod identifier;
 #[cfg(feature = "default")]
 pub mod loopback;
 #[cfg(feature = "default")]
+mod receiving;
+#[cfg(feature = "default")]
 pub mod transfer;
 
 #[cfg(feature = "default")]
@@ -56,15 +58,13 @@ use can_bus::{Bus, Frame};
 #[cfg(feature = "default")]
 use codec::hex::prefixed_number;
 #[cfg(feature = "default")]
-use context::property::J1939_SOURCE_ADDRESS;
-#[cfg(feature = "default")]
 use net::Target;
 #[cfg(feature = "default")]
 use transport::error::{Result, TransportError, protocol_error};
 #[cfg(feature = "default")]
 use transport::standing::Standing;
 #[cfg(feature = "default")]
-use transport::{Acknowledgement, Arrived, Configured, Directions, Transport};
+use transport::{Arrived, Configured, Directions, Transport};
 
 #[cfg(feature = "declaration")]
 pub use declaration::{DEFAULT_PRIORITY, DEFAULT_TIMEOUT, GLOBAL, PROPRIETARY_B};
@@ -192,45 +192,6 @@ impl J1939Transport {
         }
     }
 
-    /// Take one parameter group off the bus, whole: a single frame as it
-    /// is, a transfer collected packet by packet. A transfer by RTS/CTS is
-    /// answered by the arrival's verdict: the end of message acknowledgement
-    /// on accepted, an abort for any other reason on refused, which the
-    /// sender does not send again, an abort (resources needed elsewhere) on
-    /// failed, after which the sender sends it again. A single frame and a broadcast are
-    /// at-most-once ([`AT_MOST_ONCE`]).
-    ///
-    /// # Errors
-    /// A malformed frame, a packet out of sequence, or a peer that stops.
-    pub fn collect(&self) -> Result<Arrived> {
-        let (id, data) = self.read_frame()?;
-        match id.pgn {
-            TP_CM => self.collect_transfer(id.source, &data),
-            TP_DT => Err(protocol_error("a data packet with no connection open")),
-            _ => Ok(Arrived::whole(
-                id.origin(self.inbound.name()),
-                data,
-                Acknowledgement::at_most_once(AT_MOST_ONCE),
-            )
-            .observing(J1939_SOURCE_ADDRESS, id.source.to_string())),
-        }
-    }
-
-    fn collect_transfer(&self, peer: u8, control: &[u8]) -> Result<Arrived> {
-        match Control::parse(control)? {
-            Control::Broadcast { size, packets, pgn } => {
-                self.receive_packets(peer, pgn, size, packets, false)
-            }
-            Control::RequestToSend { size, packets, pgn } => {
-                self.receive_packets(peer, pgn, size, packets, true)
-            }
-            Control::Abort { reason, .. } => Err(protocol_error(format!(
-                "the sender aborted the transfer, reason {reason}"
-            ))),
-            other => Err(protocol_error(format!("{other:?} with no request open"))),
-        }
-    }
-
     fn send_packets(&self, destination: u8, payload: &[u8], from: u8, count: u8) -> Result<()> {
         let total = u16::from(transfer::packets_for(payload.len())?);
         let from = u16::from(from.max(1));
@@ -243,65 +204,6 @@ impl J1939Transport {
             self.transmit(TP_DT, destination, &frame)?;
         }
         Ok(())
-    }
-
-    fn receive_packets(
-        &self,
-        peer: u8,
-        pgn: u32,
-        size: u16,
-        packets: u8,
-        clearing: bool,
-    ) -> Result<Arrived> {
-        let mut bytes = Vec::with_capacity(usize::from(size));
-        let mut next: u16 = 1;
-        while next <= u16::from(packets) {
-            let left = u16::from(packets) - next + 1;
-            let window = if clearing {
-                let cleared = left.min(u16::from(self.block));
-                let clear = Control::ClearToSend {
-                    packets: u8::try_from(cleared).unwrap_or(u8::MAX),
-                    next: u8::try_from(next).unwrap_or(u8::MAX),
-                    pgn,
-                };
-                self.transmit(TP_CM, peer, &clear.encode())?;
-                cleared
-            } else {
-                left
-            };
-            for _ in 0..window {
-                let (id, data) = self.read_frame()?;
-                if id.pgn == TP_CM {
-                    return self.collect_transfer(peer, &data).and(Err(protocol_error(
-                        "a control frame in the middle of the data",
-                    )));
-                }
-                if id.pgn != TP_DT {
-                    return Err(protocol_error("a frame of another group mid-transfer"));
-                }
-                let (index, chunk) = transfer::unpack(&data)?;
-                if u16::from(index) != next {
-                    return Err(protocol_error("a data packet out of sequence"));
-                }
-                bytes.extend_from_slice(chunk);
-                next += 1;
-            }
-        }
-        bytes.truncate(usize::from(size));
-        let acknowledgement = if clearing {
-            let answering = self.clone();
-            Acknowledgement::deferred(move |verdict| {
-                let answer = Control::answering(verdict, size, packets, pgn);
-                answering.transmit(TP_CM, peer, &answer.encode())
-            })
-        } else {
-            Acknowledgement::at_most_once(AT_MOST_ONCE)
-        };
-        let origin = Identifier::new(self.priority, pgn, self.source, peer)?;
-        Ok(
-            Arrived::whole(origin.origin(self.inbound.name()), bytes, acknowledgement)
-                .observing(J1939_SOURCE_ADDRESS, peer.to_string()),
-        )
     }
 
     fn transmit(&self, pgn: u32, destination: u8, data: &[u8]) -> Result<()> {
@@ -464,5 +366,69 @@ mod tests {
         let error = node.collect().expect_err("the second packet came first");
         assert!(error.message.contains("out of sequence"), "{error}");
         assert!(!error.retryable);
+    }
+
+    #[test]
+    fn a_request_mid_transfer_ends_it_and_never_opens_a_transfer_inside_it() {
+        let (bus, here) = two_nodes();
+        let node = J1939Transport::new(Arc::clone(&here), here, 0x10)
+            .timing_out_after(Duration::from_millis(10));
+        let control = Identifier::new(6, TP_CM, 0x10, 0x20).expect("id");
+        let send = |control_frame: Control| {
+            let frame = Frame::new(control.raw(), true, &control_frame.encode()).expect("frame");
+            bus.transmit(&frame).expect("transmit");
+        };
+        // A bus node opening a transfer, then another inside it, again and
+        // again: each was taken a level deeper until the stack ran out.
+        let request = Control::RequestToSend {
+            size: 20,
+            packets: 3,
+            pgn: PROPRIETARY_A,
+        };
+        for _ in 0..200 {
+            send(request);
+        }
+        for pair in ["the first two", "the next two"] {
+            let error = node.collect().expect_err(pair);
+            assert!(
+                error
+                    .message
+                    .contains("a control frame in the middle of the data"),
+                "{pair}: {error}"
+            );
+            assert!(!error.retryable);
+        }
+
+        // Its abort mid-transfer says the sender's reason, and the transfer
+        // the sender then starts again is taken whole.
+        let (bus, here) = two_nodes();
+        let node = J1939Transport::new(Arc::clone(&here), here, 0x10)
+            .timing_out_after(Duration::from_millis(10));
+        let send = |frame: &[u8], pgn: u32| {
+            let id = Identifier::new(6, pgn, 0x10, 0x20).expect("id");
+            bus.transmit(&Frame::new(id.raw(), true, frame).expect("frame"))
+                .expect("transmit");
+        };
+        let announce = Control::Broadcast {
+            size: 9,
+            packets: 2,
+            pgn: PROPRIETARY_A,
+        };
+        send(&announce.encode(), TP_CM);
+        let abort = Control::Abort {
+            reason: 3,
+            pgn: PROPRIETARY_A,
+        };
+        send(&abort.encode(), TP_CM);
+        let error = node.collect().expect_err("aborted");
+        assert!(
+            error.message.contains("aborted the transfer, reason 3"),
+            "{error}"
+        );
+        send(&announce.encode(), TP_CM);
+        send(&transfer::packet(1, b"abcdefg").expect("packet"), TP_DT);
+        send(&transfer::packet(2, b"hi").expect("packet"), TP_DT);
+        let arrived = node.collect().expect("whole").taken().expect("taken");
+        assert_eq!(arrived.bytes, b"abcdefghi");
     }
 }
