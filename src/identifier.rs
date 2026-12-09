@@ -61,25 +61,22 @@ impl Identifier {
         if raw > 0x1fff_ffff {
             return Err(protocol_error("an identifier wider than 29 bits"));
         }
-        let format = (raw >> 16) & 0xff;
-        let specific = (raw >> 8) & 0xff;
-        let pages = (raw >> 24) & 0x03;
-        let pgn = (pages << 16) | (format << 8) | if format < PDU2 { 0 } else { specific };
+        // Three bits of priority and the two page bits, the PDU format, the
+        // PDU specific byte, the source.
+        let [top, format, specific, source] = raw.to_be_bytes();
+        let pdu1 = u32::from(format) < PDU2;
+        let extension = if pdu1 { 0 } else { specific };
         Ok(Self {
-            priority: u8::try_from((raw >> 26) & 0x07).unwrap_or(7),
-            pgn,
-            destination: if format < PDU2 {
-                u8::try_from(specific).unwrap_or(GLOBAL)
-            } else {
-                GLOBAL
-            },
-            source: u8::try_from(raw & 0xff).unwrap_or(0),
+            priority: (top >> 2) & 0x07,
+            pgn: u32::from_be_bytes([0, top & 0x03, format, extension]),
+            destination: if pdu1 { specific } else { GLOBAL },
+            source,
         })
     }
 
     /// The 29 bits on the wire.
     #[must_use]
-    pub fn raw(&self) -> u32 {
+    pub fn raw(self) -> u32 {
         let specific = if is_destination_specific(self.pgn) {
             u32::from(self.destination)
         } else {
@@ -93,7 +90,7 @@ impl Identifier {
 
     /// `j1939://<bus>/0x<pgn>?from=0x<source>`.
     #[must_use]
-    pub fn origin(&self, bus: &str) -> String {
+    pub fn origin(self, bus: &str) -> String {
         format!("j1939://{bus}/{:#x}?from={:#x}", self.pgn, self.source)
     }
 }

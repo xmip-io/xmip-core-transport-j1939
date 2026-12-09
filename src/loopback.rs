@@ -38,8 +38,7 @@ impl J1939Transport {
     /// round stands up its own.
     #[must_use]
     pub fn loopback() -> Self {
-        let idle = can_bus::simulated("loopback");
-        Self::new(Arc::clone(&idle), idle, SENDER)
+        Self::on_node(can_bus::simulated("loopback"), SENDER)
             .addressed_to(PROPRIETARY_A, RECEIVER)
             .timing_out_after(LOOPBACK_TIMEOUT)
     }
@@ -47,13 +46,11 @@ impl J1939Transport {
     /// The sending node's end of the session at `address`.
     fn sender(&self, address: &str) -> Result<Self> {
         let session = self.standing.session(address)?;
-        Ok(
-            Self::new(Arc::clone(&session.near), session.near, self.source)
-                .addressed_to(self.pgn, self.destination)
-                .at_priority(self.priority)
-                .clearing(self.block)
-                .timing_out_after(self.timeout),
-        )
+        Ok(Self::on_node(session.near, self.source)
+            .addressed_to(self.pgn, self.destination)
+            .at_priority(self.priority)
+            .clearing(self.block)
+            .timing_out_after(self.timeout))
     }
 }
 
@@ -72,7 +69,7 @@ impl Loopback for J1939Transport {
     /// session: the address is forgotten once the group is taken.
     fn far_end(&self) -> Result<Box<dyn FarEnd>> {
         let session = Session::fresh();
-        let receiver = Self::new(Arc::clone(&session.far), Arc::clone(&session.far), RECEIVER)
+        let receiver = Self::on_node(Arc::clone(&session.far), RECEIVER)
             .at_priority(self.priority)
             .clearing(self.block)
             .timing_out_after(self.timeout);
@@ -89,7 +86,8 @@ impl Loopback for J1939Transport {
 
     /// No socket to poke. An abort is what no exchange opens with, so a
     /// receiver whose sender was refused reads it and is judged now rather
-    /// than at its deadline.
+    /// than at its deadline. A poke that fails changes nothing: the receiver
+    /// is then judged at its deadline, as it would be without one.
     fn unblock(&self, address: &str) {
         if let Ok(sender) = self.sender(address) {
             let abort = Control::Abort {
@@ -154,10 +152,10 @@ mod tests {
     #[test]
     fn a_transfer_is_aborted_for_good_when_refused_and_to_be_sent_again_when_failed() {
         let session = Session::fresh();
-        let receiver = J1939Transport::new(Arc::clone(&session.far), session.far, RECEIVER)
-            .timing_out_after(LOOPBACK_TIMEOUT);
-        let sender = J1939Transport::new(Arc::clone(&session.near), session.near, SENDER)
-            .timing_out_after(LOOPBACK_TIMEOUT);
+        let receiver =
+            J1939Transport::on_node(session.far, RECEIVER).timing_out_after(LOOPBACK_TIMEOUT);
+        let sender =
+            J1939Transport::on_node(session.near, SENDER).timing_out_after(LOOPBACK_TIMEOUT);
         let payload = patterned(20);
         let sent = payload.clone();
         let sending = std::thread::spawn(move || {
