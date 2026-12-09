@@ -59,17 +59,17 @@ mod tests {
     use super::*;
     use crate::{DEFAULT_PRIORITY, DEFAULT_TIMEOUT, PROPRIETARY_B};
     use can_bus::loopback::Session;
-    use xcore::settings::{Applies, Given};
+    use xcore::settings::{Applies, Given, given};
 
     #[test]
     fn j1939_declares_its_settings_and_reads_through_them() {
         let declared = J1939Transport::SETTINGS;
-        assert!(declared.problems().is_empty(), "{:?}", declared.problems());
+        declared.assert_sound();
 
         let given = [
             ("source".to_string(), Given::Integer(0x21)),
             ("destination".to_string(), Given::Integer(0x10)),
-            ("timeout".to_string(), Given::Text("250ms".to_string())),
+            given("timeout", "250ms"),
         ];
         let read = declared.read(Applies::Send, &given).expect("read");
         let node = J1939Transport::on(Session::fresh().near, &read);
