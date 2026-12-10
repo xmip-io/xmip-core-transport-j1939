@@ -1,4 +1,10 @@
 #![forbid(unsafe_code)]
+// A frame read off a bus is a Party's bytes: every sum and every index on
+// them is checked (learn-rust-design.md rule 13).
+#![cfg_attr(
+    not(test),
+    warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)
+)]
 
 //! Streams that cross a vehicle's bus as SAE J1939 parameter groups.
 //!
@@ -89,7 +95,7 @@ pub const AT_MOST_ONCE: &str = "a J1939 single frame or broadcast (BAM) is answe
 /// `outbound` carries what this node transmits, `inbound` what the others
 /// do; on a vehicle and on the simulated bus they are one node.
 #[cfg(feature = "default")]
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct J1939Transport {
     outbound: Arc<dyn Bus>,
     inbound: Arc<dyn Bus>,
@@ -119,6 +125,13 @@ impl J1939Transport {
             timeout: DEFAULT_TIMEOUT,
             standing: Standing::default(),
         }
+    }
+
+    /// A node at address `source` on one node of a bus, both directions on
+    /// it: what a vehicle's interface and the simulated bus are.
+    #[must_use]
+    pub fn on_node(node: Arc<dyn Bus>, source: u8) -> Self {
+        Self::new(Arc::clone(&node), node, source)
     }
 
     /// Send `pgn` to `destination`: [`GLOBAL`] broadcasts, and a long
@@ -156,7 +169,12 @@ impl J1939Transport {
         if payload.len() <= SINGLE_FRAME {
             return self.transmit(pgn, destination, payload);
         }
-        let size = u16::try_from(payload.len()).unwrap_or(u16::MAX);
+        let Ok(size) = u16::try_from(payload.len()) else {
+            return Err(protocol_error(format!(
+                "{} bytes, over the size a TP.CM frame says",
+                payload.len()
+            )));
+        };
         if destination == GLOBAL {
             let announce = Control::Broadcast { size, packets, pgn };
             self.transmit(TP_CM, GLOBAL, &announce.encode())?;
@@ -192,16 +210,18 @@ impl J1939Transport {
         }
     }
 
+    /// `count` packets from sequence number `from` on, none past the last.
     fn send_packets(&self, destination: u8, payload: &[u8], from: u8, count: u8) -> Result<()> {
-        let total = u16::from(transfer::packets_for(payload.len())?);
-        let from = u16::from(from.max(1));
-        let last = (from + u16::from(count) - 1).min(total);
-        for index in from..=last {
-            let start = usize::from(index - 1) * PACKET_DATA;
-            let end = (start + PACKET_DATA).min(payload.len());
-            let sequence = u8::try_from(index).unwrap_or(u8::MAX);
-            let frame = transfer::packet(sequence, &payload[start..end])?;
-            self.transmit(TP_DT, destination, &frame)?;
+        let first = from.max(1);
+        let packets = (first..=u8::MAX)
+            .zip(
+                payload
+                    .chunks(PACKET_DATA)
+                    .skip(usize::from(first).saturating_sub(1)),
+            )
+            .take(usize::from(count));
+        for (sequence, chunk) in packets {
+            self.transmit(TP_DT, destination, &transfer::packet(sequence, chunk)?)?;
         }
         Ok(())
     }
@@ -220,7 +240,8 @@ impl J1939Transport {
     }
 
     fn read_frame(&self) -> Result<(Identifier, Vec<u8>)> {
-        let deadline = Instant::now() + self.timeout;
+        // A wait longer than the clock counts never ends.
+        let deadline = Instant::now().checked_add(self.timeout);
         loop {
             if let Some(frame) = self.inbound.receive(self.timeout)? {
                 if !frame.extended {
@@ -228,7 +249,7 @@ impl J1939Transport {
                 }
                 return Ok((Identifier::parse(frame.id)?, frame.data));
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 return Err(protocol_error("no J1939 frame before the deadline"));
             }
             // An in-process bus answers at once when it is empty; let the
@@ -248,11 +269,11 @@ impl J1939Transport {
             self.pgn
         } else {
             prefixed_number(path)
-                .map_err(|_| protocol_error(format!("{path} is not a group number")))?
+                .map_err(|why| protocol_error(format!("{path} is not a group number: {why}")))?
         };
         let destination = match named.query_value("to") {
             Some(to) => prefixed_number(&to)
-                .map_err(|_| protocol_error(format!("{to} is not an address")))?,
+                .map_err(|why| protocol_error(format!("{to} is not an address: {why}")))?,
             None => self.destination,
         };
         Ok((pgn, destination))
@@ -311,9 +332,8 @@ mod tests {
         // A node does not hear its own frames, so another sends what it
         // collects, from the same source address.
         let (there, here) = two_nodes();
-        let sender = J1939Transport::new(Arc::clone(&there), there, 0x10);
-        let node = J1939Transport::new(Arc::clone(&here), here, 0x10)
-            .timing_out_after(Duration::from_millis(10));
+        let sender = J1939Transport::on_node(there, 0x10);
+        let node = J1939Transport::on_node(here, 0x10).timing_out_after(Duration::from_millis(10));
         sender.send("j1939://can0/0xfeca", b"rpm").expect("sending");
         let arrived = node.collect().expect("collect");
         assert!(!arrived.defers(), "a single frame is at-most-once");
@@ -344,8 +364,7 @@ mod tests {
     fn a_frame_that_breaks_the_protocol_is_refused() {
         // The frames that break the protocol come from another node.
         let (bus, here) = two_nodes();
-        let node = J1939Transport::new(Arc::clone(&here), here, 0x10)
-            .timing_out_after(Duration::from_millis(10));
+        let node = J1939Transport::on_node(here, 0x10).timing_out_after(Duration::from_millis(10));
         bus.transmit(&Frame::new(0x181, false, b"std").expect("frame"))
             .expect("transmit");
         assert!(node.collect().is_err(), "an 11-bit frame is not J1939");
@@ -371,8 +390,7 @@ mod tests {
     #[test]
     fn a_request_mid_transfer_ends_it_and_never_opens_a_transfer_inside_it() {
         let (bus, here) = two_nodes();
-        let node = J1939Transport::new(Arc::clone(&here), here, 0x10)
-            .timing_out_after(Duration::from_millis(10));
+        let node = J1939Transport::on_node(here, 0x10).timing_out_after(Duration::from_millis(10));
         let control = Identifier::new(6, TP_CM, 0x10, 0x20).expect("id");
         let send = |control_frame: Control| {
             let frame = Frame::new(control.raw(), true, &control_frame.encode()).expect("frame");
@@ -402,8 +420,7 @@ mod tests {
         // Its abort mid-transfer says the sender's reason, and the transfer
         // the sender then starts again is taken whole.
         let (bus, here) = two_nodes();
-        let node = J1939Transport::new(Arc::clone(&here), here, 0x10)
-            .timing_out_after(Duration::from_millis(10));
+        let node = J1939Transport::on_node(here, 0x10).timing_out_after(Duration::from_millis(10));
         let send = |frame: &[u8], pgn: u32| {
             let id = Identifier::new(6, pgn, 0x10, 0x20).expect("id");
             bus.transmit(&Frame::new(id.raw(), true, frame).expect("frame"))

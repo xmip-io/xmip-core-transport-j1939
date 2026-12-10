@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use can_bus::Bus;
 use transport::Configured;
-use transport::error::Result;
+use transport::error::{Result, protocol_error};
 use xcore::settings::{Read, Settings};
 
 use crate::{J1939Transport, declaration};
@@ -21,36 +21,44 @@ impl Configured for J1939Transport {
     }
 
     fn configured(address: &str, settings: &Read) -> Result<Self> {
-        Ok(Self::on(can_bus::open_bus(address)?, settings))
+        Self::on(can_bus::open_bus(address)?, settings)
     }
 }
 
 impl J1939Transport {
     /// This node on `bus`, both directions on the one node, as the settings
     /// read say.
-    pub(crate) fn on(bus: Arc<dyn Bus>, settings: &Read) -> Self {
-        // The declaration holds every integer within its range.
-        let byte = |name| {
-            settings
-                .optional_integer(name)
-                .map(|n| u8::try_from(n).unwrap_or(0))
+    ///
+    /// # Errors
+    /// A setting outside the range its declaration holds it to.
+    pub(crate) fn on(bus: Arc<dyn Bus>, settings: &Read) -> Result<Self> {
+        let byte = |name: &str| -> Result<Option<u8>> {
+            match settings.optional_integer(name).map(u8::try_from) {
+                None => Ok(None),
+                Some(Ok(byte)) => Ok(Some(byte)),
+                // The conversion's error says no more than that it is out of
+                // range.
+                Some(Err(_)) => Err(protocol_error(format!("{name} is outside 0 to 255"))),
+            }
         };
-        let source = byte("source").unwrap_or(0);
-        let mut node = Self::new(Arc::clone(&bus), bus, source);
+        let mut node = Self::on_node(bus, byte("source")?.unwrap_or(0));
         // Both are the Send side's, so a Send Location has both and a
         // Receive Location neither.
         if let (Some(pgn), Some(destination)) =
-            (settings.optional_integer("pgn"), byte("destination"))
+            (settings.optional_integer("pgn"), byte("destination")?)
         {
-            node = node.addressed_to(u32::try_from(pgn).unwrap_or(0), destination);
+            let Ok(pgn) = u32::try_from(pgn) else {
+                return Err(protocol_error(format!("pgn {pgn} is out of range")));
+            };
+            node = node.addressed_to(pgn, destination);
         }
-        if let Some(priority) = byte("priority") {
+        if let Some(priority) = byte("priority")? {
             node = node.at_priority(priority);
         }
-        if let Some(block) = byte("block") {
+        if let Some(block) = byte("block")? {
             node = node.clearing(block);
         }
-        node
+        Ok(node)
     }
 }
 
@@ -72,21 +80,22 @@ mod tests {
             given("timeout", "250ms"),
         ];
         let read = declared.read(Applies::Send, &given).expect("read");
-        let node = J1939Transport::on(Session::fresh().near, &read);
+        let node = J1939Transport::on(Session::fresh().near, &read).expect("built");
         assert_eq!(node.source, 0x21);
         assert_eq!((node.pgn, node.destination), (PROPRIETARY_B, 0x10));
         assert_eq!(node.priority, DEFAULT_PRIORITY);
         // The Location's timeout is what `open` hands the node once it is
         // built (`Configured::finished`), here on the simulated bus by its own
         // constructor, so it holds where a build opens the kernel's.
-        let opened =
-            J1939Transport::on(can_bus::simulated("can0"), &read).finished(&read, Applies::Send);
+        let opened = J1939Transport::on(can_bus::simulated("can0"), &read)
+            .expect("built")
+            .finished(&read, Applies::Send);
         assert_eq!(opened.timeout, std::time::Duration::from_millis(250));
         // Left out, the Location waits the default it declares.
         let unsaid = declared.read(Applies::Receive, &given[..1]).expect("read");
         let timeout = unsaid.optional_duration(transport::configured::TIMEOUT);
         assert_eq!(timeout, Some(DEFAULT_TIMEOUT));
-        let node = J1939Transport::on(Session::fresh().near, &unsaid);
+        let node = J1939Transport::on(Session::fresh().near, &unsaid).expect("built");
         assert_eq!(node.timeout, DEFAULT_TIMEOUT);
 
         let Err(refused) = J1939Transport::open("can0", Applies::Receive, &given[..2]) else {

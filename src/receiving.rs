@@ -61,15 +61,18 @@ impl J1939Transport {
     ) -> Result<Arrived> {
         // Room for what the packets announced carry, at most the ceiling,
         // never for the size the sender claimed beside them.
-        let mut bytes = Vec::with_capacity(usize::from(packets) * PACKET_DATA);
-        let mut next: u16 = 1;
-        while next <= u16::from(packets) {
-            let left = u16::from(packets) - next + 1;
+        let mut bytes = Vec::with_capacity(usize::from(packets).saturating_mul(PACKET_DATA));
+        let mut received: u8 = 0;
+        while received < packets {
+            // Fewer received than announced, so neither what is left nor the
+            // next sequence number passes 255.
+            let left = packets.saturating_sub(received);
+            let next = received.saturating_add(1);
             let window = if clearing {
-                let cleared = left.min(u16::from(self.block));
+                let cleared = left.min(self.block);
                 let clear = Control::ClearToSend {
-                    packets: u8::try_from(cleared).unwrap_or(u8::MAX),
-                    next: u8::try_from(next).unwrap_or(u8::MAX),
+                    packets: cleared,
+                    next,
                     pgn,
                 };
                 self.transmit(TP_CM, peer, &clear.encode())?;
@@ -77,7 +80,7 @@ impl J1939Transport {
             } else {
                 left
             };
-            for _ in 0..window {
+            for expected in (next..=u8::MAX).take(usize::from(window)) {
                 let (id, data) = self.read_frame()?;
                 if id.pgn == TP_CM {
                     // Until 2026-12-06 a request here opened a transfer a
@@ -93,12 +96,13 @@ impl J1939Transport {
                     return Err(protocol_error("a frame of another group mid-transfer"));
                 }
                 let (index, chunk) = transfer::unpack(&data)?;
-                if u16::from(index) != next {
+                if index != expected {
                     return Err(protocol_error("a data packet out of sequence"));
                 }
                 bytes.extend_from_slice(chunk);
-                next += 1;
             }
+            // At most what is left: the sum stays at `packets`.
+            received = received.saturating_add(window);
         }
         bytes.truncate(usize::from(size));
         let acknowledgement = if clearing {

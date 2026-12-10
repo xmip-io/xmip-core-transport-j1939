@@ -102,7 +102,7 @@ impl Control {
     #[must_use]
     pub fn encode(self) -> [u8; 8] {
         let [lo, mid, hi, _] = self.pgn().to_le_bytes();
-        let head: [u8; 5] = match self {
+        let [control, a, b, c, d] = match self {
             Self::RequestToSend { size, packets, .. } => {
                 let [a, b] = size.to_le_bytes();
                 [REQUEST_TO_SEND, a, b, packets, PADDING]
@@ -120,7 +120,7 @@ impl Control {
             }
             Self::Abort { reason, .. } => [ABORT, reason, PADDING, PADDING, PADDING],
         };
-        [head[0], head[1], head[2], head[3], head[4], lo, mid, hi]
+        [control, a, b, c, d, lo, mid, hi]
     }
 
     /// The control frame eight bytes name.
@@ -166,7 +166,11 @@ impl Control {
 /// A size over [`CEILING`].
 pub fn packets_for(size: usize) -> Result<u8> {
     ceiling::within(size, CEILING, "one J1939 transfer carries")?;
-    Ok(u8::try_from(size.div_ceil(PACKET_DATA).max(1)).unwrap_or(u8::MAX))
+    u8::try_from(size.div_ceil(PACKET_DATA).max(1)).map_err(|why| {
+        protocol_error(format!(
+            "{size} bytes take more packets than a sequence number counts: {why}"
+        ))
+    })
 }
 
 /// The `index`th data packet, carrying `chunk` padded to seven bytes.
@@ -181,8 +185,11 @@ pub fn packet(index: u8, chunk: &[u8]) -> Result<[u8; 8]> {
         return Err(protocol_error("a data packet carries at most seven bytes"));
     }
     let mut frame = [PADDING; 8];
-    frame[0] = index;
-    frame[1..=chunk.len()].copy_from_slice(chunk);
+    let [sequence, data @ ..] = &mut frame;
+    *sequence = index;
+    for (slot, byte) in data.iter_mut().zip(chunk) {
+        *slot = *byte;
+    }
     Ok(frame)
 }
 
